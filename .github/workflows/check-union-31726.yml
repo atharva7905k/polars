@@ -1,4 +1,4 @@
-# Fork-only check. Keep this file out of the upstream PR.
+# Temporary fork-only check. Exclude this file from the upstream PR.
 name: Check Polars SQL UNION ALL
 on:
   push:
@@ -9,10 +9,11 @@ permissions:
 
 jobs:
   check:
-    if: github.repository != 'pola-rs/polars'
+    if: github.repository == 'atharva7905k/polars'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
+      BASE: 4d5208aa6e71725ce542d64366d66b5ba4a79b12
       CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -23,46 +24,74 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 10
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Build the checked-out Python bindings
-        id: build
+      - name: Verify base and build patched Polars
         run: |
+          git merge-base --is-ancestor "$BASE" HEAD
+          git diff --stat "$BASE" HEAD
           rustc --version
           make requirements
           make build
+          python -m pip --python ../.venv/bin/python install duckdb pyarrow
           ../.venv/bin/python -c 'import polars as pl; print(pl.__version__, pl.__file__)'
-      - name: Run SQL set operations and regression tests
+      - name: Test patched Polars with skip reasons
         run: |
-          ../.venv/bin/python -m pytest -o addopts= -q \
+          ../.venv/bin/python -m pytest -o addopts= -v -rs \
             tests/unit/sql/test_set_ops.py \
             tests/unit/sql/test_union_all_31726.py
-      - name: Measure each chain in a fresh Linux process
-        if: always() && !cancelled() && steps.build.outcome == 'success'
+      - name: Measure patched UNION ALL
         run: |
-          test -x ../.venv/bin/python || exit 1
-          failures=0
-          for n in 100 200 400 600 800; do
-            echo "Testing $n inputs"
-            if ! ../.venv/bin/python - "$n" <<'PY'
+          cat > "$RUNNER_TEMP/union-bench.py" <<'PY'
           import resource
+          import subprocess
           import sys
           import time
+
+          if len(sys.argv) == 2:
+              variant = sys.argv[1]
+              for n in (100, 200, 400, 600, 800):
+                  print(f"Testing {variant} n={n}", flush=True)
+                  try:
+                      proc = subprocess.run(
+                          [sys.executable, __file__, variant, str(n)], timeout=120
+                      )
+                  except subprocess.TimeoutExpired:
+                      print(f"{variant} n={n}: timed out after 120s", flush=True)
+                      sys.exit(1)
+                  if proc.returncode:
+                      print(f"{variant} n={n}: child return code {proc.returncode}", flush=True)
+                      sys.exit(1)
+              sys.exit(0)
+
           import polars as pl
 
-          n = int(sys.argv[1])
+          variant, n = sys.argv[1], int(sys.argv[2])
           sql = " UNION ALL ".join(f"SELECT {i} AS x" for i in range(n))
           start = time.perf_counter()
-          df = pl.SQLContext().execute(sql, eager=False).collect()
+          result = pl.SQLContext().execute(sql, eager=False).collect()
           elapsed = time.perf_counter() - start
           rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-          assert sorted(df["x"].to_list()) == list(range(n))
-          print(f"n={n} peak_RSS={rss:.1f} MiB elapsed={elapsed:.3f}s")
+          assert result.columns == ["x"]
+          assert sorted(result["x"].to_list()) == list(range(n))
+          print(f"{variant} n={n} peak_RSS={rss:.1f} MiB elapsed={elapsed:.3f}s", flush=True)
           PY
-            then
-              failures=1
-            fi
-          done
-          exit "$failures"
+          ulimit -c 0
+          ../.venv/bin/python "$RUNNER_TEMP/union-bench.py" patched
+      - name: Rebuild with the original planner in this runner only
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          path=crates/polars-sql/src/context.rs
+          git restore --source="$BASE" --worktree -- "$path"
+          git diff --exit-code "$BASE" -- "$path"
+          git diff --stat HEAD -- "$path"
+          cd py-polars
+          make build
+          ../.venv/bin/python -c 'import polars as pl; print(pl.__version__, pl.__file__)'
+      - name: Measure original UNION ALL (stops on first failure)
+        run: |
+          ulimit -c 0
+          ../.venv/bin/python "$RUNNER_TEMP/union-bench.py" original
