@@ -1,0 +1,68 @@
+# Fork-only check. Keep this file out of the upstream PR.
+name: Check Polars SQL UNION ALL
+on:
+  push:
+    branches: [check-union-31726]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.repository != 'pola-rs/polars'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        working-directory: py-polars
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build the checked-out Python bindings
+        id: build
+        run: |
+          rustc --version
+          make requirements
+          make build
+          .venv/bin/python -c 'import polars as pl; print(pl.__version__, pl.__file__)'
+      - name: Run SQL set operations and regression tests
+        run: |
+          .venv/bin/python -m pytest -o addopts= -q \
+            tests/unit/sql/test_set_ops.py \
+            tests/unit/sql/test_union_all_31726.py
+      - name: Measure each chain in a fresh Linux process
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: |
+          test -x .venv/bin/python || exit 1
+          failures=0
+          for n in 100 200 400 600 800; do
+            echo "Testing $n inputs"
+            if ! .venv/bin/python - "$n" <<'PY'
+          import resource
+          import sys
+          import time
+          import polars as pl
+
+          n = int(sys.argv[1])
+          sql = " UNION ALL ".join(f"SELECT {i} AS x" for i in range(n))
+          start = time.perf_counter()
+          df = pl.SQLContext().execute(sql, eager=False).collect()
+          elapsed = time.perf_counter() - start
+          rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+          assert sorted(df["x"].to_list()) == list(range(n))
+          print(f"n={n} peak_RSS={rss:.1f} MiB elapsed={elapsed:.3f}s")
+          PY
+            then
+              failures=1
+            fi
+          done
+          exit "$failures"
