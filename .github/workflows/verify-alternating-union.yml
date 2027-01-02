@@ -1,0 +1,185 @@
+name: Verify alternating SQL UNION
+
+on:
+  push:
+    branches: [check-alternating-union]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-alternating-union
+  cancel-in-progress: false
+
+jobs:
+  focused:
+    if: github.repository == 'atharva7905k/polars' && github.ref == 'refs/heads/check-alternating-union'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+      POLARS_FORCE_PKG: "32"
+      POLARS_MAX_THREADS: "2"
+      PYTHONUNBUFFERED: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch the check commit, proposed fix and upstream base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Check the commit layout and save the exact diff
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/results"
+          mkdir -p "$OUT"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          BASE=$(git rev-parse HEAD~2)
+          FIX=$(git rev-parse HEAD^)
+          echo "FIX=$FIX" >> "$GITHUB_ENV"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'Upstream %s\nFix %s\nCheck %s\n' "$BASE" "$FIX" "$GITHUB_SHA" | tee "$OUT/revisions.txt"
+          git diff --name-only "$FIX" HEAD | diff -u <(printf '%s\n' .github/union-check/check_union_chains.py .github/union-check/compare_queries.py .github/workflows/verify-alternating-union.yml) -
+          git diff --name-only "$BASE" "$FIX" | diff -u <(printf '%s\n' crates/polars-sql/src/context.rs py-polars/tests/unit/sql/test_set_ops.py) -
+          git diff --check "$BASE" "$FIX"
+          git diff --stat "$BASE" "$FIX"
+          git diff --full-index --binary "$BASE" "$FIX" > "$OUT/polars-alternating-union.patch"
+          cp .github/union-check/{check_union_chains,compare_queries}.py "$OUT/"
+          git switch --detach "$BASE"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install just the build and test dependencies
+        run: |
+          set -euo pipefail
+          channel=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+          rustc --version
+          python -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check --only-binary=:all: \
+            pytest==9.0.3 pytest-xdist==3.8.0 hypothesis==6.177.1 numpy==2.5.5 \
+            duckdb==2.0.1 pyarrow==27.0.0 pytz==2026.6 ruff==0.15.21 mypy==2.3.0
+          make update-cargo-env
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          echo "PYTHONPATH=$PWD/py-polars/runtime/polars-runtime-32:$PWD/py-polars/src:$PWD/py-polars" >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/build-runtime.sh" <<'BUILD'
+          set -euo pipefail
+          cargo build --locked --manifest-path py-polars/runtime/polars-runtime-32/Cargo.toml --features backtrace_filter
+          ln -sfn "$PWD/target/debug/lib_polars_runtime.so" py-polars/runtime/polars-runtime-32/_polars_runtime_32/_polars_runtime.abi3.so
+          python - <<'PY'
+          from pathlib import Path
+          import polars as pl
+          import polars._plr as rt
+          print(pl.__version__, pl.__file__, rt.__file__)
+          assert Path(pl.__file__).resolve() == Path("py-polars/src/polars/__init__.py").resolve()
+          assert Path(rt.__file__).resolve() == Path("target/debug/lib_polars_runtime.so").resolve()
+          PY
+          BUILD
+
+      - name: Probe unmodified upstream at 800 branches
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD
+          bash "$RUNNER_TEMP/build-runtime.sh"
+          ulimit -s 8192
+          ulimit -c 0
+          python "$OUT/check_union_chains.py" --baseline 800 | tee "$OUT/baseline.log"
+
+      - name: Switch to the exact proposed PR commit
+        run: |
+          set -euo pipefail
+          git switch --detach "$FIX"
+          test "$(git rev-parse HEAD)" = "$FIX"
+          git diff --exit-code HEAD
+          cp --parents crates/polars-sql/src/context.rs py-polars/tests/unit/sql/test_set_ops.py "$OUT"
+
+      - name: Check only polars-sql and the changed Python test file
+        run: |
+          set -euo pipefail
+          cargo fmt -p polars-sql --check
+          cargo clippy --locked -p polars-sql 2>&1 | tee "$OUT/clippy.log"
+          cd py-polars
+          ruff check --no-fix tests/unit/sql/test_set_ops.py
+          ruff format --check tests/unit/sql/test_set_ops.py
+          python -m mypy --num-workers 0 tests/unit/sql/test_set_ops.py
+
+      - name: Build the patched runtime
+        run: bash "$RUNNER_TEMP/build-runtime.sh"
+
+      - name: Run only SQL set-operation unit tests
+        run: |
+          set -euo pipefail
+          ulimit -s 8192
+          ulimit -c 0
+          python -m pytest -o addopts= -q -rs --tb=short --junitxml="$OUT/set-ops.xml" py-polars/tests/unit/sql/test_set_ops.py | tee "$OUT/pytest.log"
+          python - "$OUT/set-ops.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          for name, count in (("test_union_alternating_quantifiers", 2), ("test_union_alternating_before_cast", 1)):
+              found = [c for c in cases if c.get("name", "").split("[")[0] == name]
+              assert len(found) >= count and all(c.find("skipped") is None for c in found), name
+          PY
+
+      - name: Compare short chains with fully parenthesized left-to-right queries
+        run: |
+          set -euo pipefail
+          ulimit -s 8192
+          ulimit -c 0
+          python "$OUT/compare_queries.py" | tee "$OUT/compare.log"
+
+      - name: Verify all 16 positional cases with an 8 MiB stack
+        run: |
+          set -euo pipefail
+          ulimit -s 8192
+          ulimit -c 0
+          echo "Stack limit in KiB is $(ulimit -s)"
+          python "$OUT/check_union_chains.py" 8 800 3000 10000 | tee "$OUT/positional.log"
+          test "$(grep -cE '^[0-9]+ [a-z-]+ PASS verified' "$OUT/positional.log")" -eq 16
+
+      - name: Require evidence of both upstream failures
+        run: |
+          set -euo pipefail
+          missing=0
+          for mode in distinct-first all-first; do
+            if ! grep -Eq "^800 $mode CRASH -11 (execute|collect_schema|collect) " "$OUT/baseline.log"; then
+              echo "::error::Upstream SIGSEGV was not reproduced for $mode. Review the baseline log and upstream SHA."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Summarize actual results
+        if: always()
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/results"
+          cd "$RUNNER_TEMP/results"
+          for file in revisions.txt baseline.log pytest.log compare.log positional.log; do
+            if test -f "$file"; then
+              {
+                printf '### %s\n\n~~~text\n' "$file"
+                tail -n 24 "$file"
+                printf '\n~~~\n\n'
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Save the tested patch, sources, verifier and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: union-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: warn
+          retention-days: 7
